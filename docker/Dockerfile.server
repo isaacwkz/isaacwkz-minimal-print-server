@@ -1,0 +1,27 @@
+FROM ubuntu:jammy AS builder
+
+# Install necessary packages
+RUN apt update && apt install -y \
+    build-essential \
+    gcc-aarch64-linux-gnu \
+    g++-aarch64-linux-gnu \
+    cmake \
+    git
+
+# Copy the source code into the container
+COPY ./print-server/. /code
+COPY ./common/third-party /code
+
+# Create output directory
+RUN mkdir -p /out
+
+# Build the code
+WORKDIR /code
+RUN mkdir -p out && cd out && \
+    cmake .. && \
+    make -j${nproc} && \
+    cp print-server /out/print-server
+
+# Use a second stage to minimize the final image
+FROM scratch
+COPY --from=builder /out/ /bin
