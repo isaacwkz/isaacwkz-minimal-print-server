@@ -14,9 +14,9 @@ project(print-server VERSION 1.0.0 LANGUAGES C CXX)
 #     ${CMAKE_SOURCE_DIR}/third-party/
 # )
 
-# set(THIRD_PARTY_INC_DIRS
-#     ${CMAKE_SOURCE_DIR}/
-# )
+set(THIRD_PARTY_INC_DIRS
+    ${CMAKE_SOURCE_DIR}/cpp-httplib
+)
 
 set(APP_SRC_FILE
     ${CMAKE_SOURCE_DIR}/src/*.c
