@@ -1,0 +1,60 @@
+FROM debian:bookworm AS builder
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+# Enable arm64 multiarch and install cross-toolchain + target dev headers
+RUN dpkg --add-architecture arm64 && \
+    apt-get update && \
+    apt-get install -y --no-install-recommends \
+    ca-certificates \
+    wget \
+    xz-utils \
+    file \
+    pkg-config \
+    crossbuild-essential-arm64 \
+    libcups2-dev:arm64 \
+    libusb-1.0-0-dev:arm64 && \
+    rm -rf /var/lib/apt/lists/*
+
+# Persist cross-compilation environment variables across all layers
+ENV TARGET=aarch64-linux-gnu \
+    CC=aarch64-linux-gnu-gcc \
+    CXX=aarch64-linux-gnu-g++ \
+    AR=aarch64-linux-gnu-ar \
+    STRIP=aarch64-linux-gnu-strip \
+    RANLIB=aarch64-linux-gnu-ranlib \
+    PKG_CONFIG_LIBDIR=/usr/lib/aarch64-linux-gnu/pkgconfig:/usr/share/pkgconfig \
+    PKG_CONFIG_SYSROOT_DIR=/
+
+WORKDIR /src
+RUN wget -q https://downloads.sourceforge.net/project/gimp-print/gutenprint-5.3/5.3.5/gutenprint-5.3.5.tar.xz && \
+    tar -xf gutenprint-5.3.5.tar.xz
+
+WORKDIR /src/gutenprint-5.3.5
+RUN ./configure \
+    --build=x86_64-pc-linux-gnu \
+    --host=aarch64-linux-gnu \
+    --prefix=/usr \
+    --sysconfdir=/etc \
+    --localstatedir=/var \
+    --libdir=/usr/lib/aarch64-linux-gnu \
+    --with-cups \
+    --disable-nls \
+    --without-doc \
+    --without-gimp2 \
+    --disable-static-genppd \
+    CUPS_CONFIG=/usr/bin/cups-config
+
+RUN make -j"$(nproc)" && \
+    make install DESTDIR=/staging
+
+# Verify architecture of built binaries before packaging
+RUN file /staging/usr/lib/cups/driver/gutenprint.5.3 && \
+    file /staging/usr/lib/cups/backend/gutenprint53+usb
+
+RUN mkdir -p /out && \
+    tar -C /staging -czf /out/gutenprint-5.3.5-arm64.tar.gz .
+
+# Export stage containing only the tarball artifact
+FROM scratch
+COPY --from=builder /out/gutenprint-5.3.5-arm64.tar.gz /

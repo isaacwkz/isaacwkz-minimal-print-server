@@ -1,0 +1,37 @@
+FROM ubuntu:jammy AS builder
+
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
+
+# Add arm64 sources for cross-compilation
+RUN dpkg --add-architecture arm64 && \
+    sed -i 's/^deb http/deb [arch=amd64] http/' /etc/apt/sources.list && \
+    echo "deb [arch=arm64] https://ports.ubuntu.com/ubuntu-ports jammy main restricted universe multiverse" >> /etc/apt/sources.list && \
+    echo "deb [arch=arm64] https://ports.ubuntu.com/ubuntu-ports jammy-updates main restricted universe multiverse" >> /etc/apt/sources.list && \
+    echo "deb [arch=arm64] https://ports.ubuntu.com/ubuntu-ports jammy-security main restricted universe multiverse" >> /etc/apt/sources.list
+
+# Install necessary packages
+RUN apt-get update && apt-get install -y \
+    build-essential \
+    gcc-aarch64-linux-gnu \
+    g++-aarch64-linux-gnu \
+    libcups2-dev:arm64 \
+    cmake \
+    git
+
+# Copy the source code into the container
+COPY ./print-cli-client /code
+COPY ./common /code/common
+
+# Create output directory
+RUN mkdir -p /out
+
+# Build the code
+WORKDIR /code
+RUN mkdir -p out && cd out && \
+    cmake .. && \
+    make -j${nproc} && \
+    cp print-cli-client /out/print-cli-client
+
+# Use a second stage to minimize the final image
+FROM scratch
+COPY --from=builder /out/ /bin

@@ -1,0 +1,5 @@
+BasedOnStyle: Google
+
+AlignConsecutiveDeclarations: Consecutive
+AlignConsecutiveMacros: Consecutive
+AlignConsecutiveAssignments: Consecutive
