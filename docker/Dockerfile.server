@@ -20,8 +20,11 @@ RUN apt-get update && apt-get install -y \
 
 # Copy the source code into the container
 COPY ./print-server /code
-COPY ./common/third-party /code/third-party
-COPY ./common /code/common
+COPY ./common/include /code/common/include
+COPY ./common/src /code/common/src
+COPY ./common/third-party/cpp-httplib /code/third-party/cpp-httplib
+COPY ./common/third-party/stb /code/third-party/stb
+COPY ./common/third-party/json /code/third-party/json
 
 # Create output directory
 RUN mkdir -p /out
@@ -30,7 +33,7 @@ RUN mkdir -p /out
 WORKDIR /code
 RUN mkdir -p out && cd out && \
     cmake .. && \
-    make -j${nproc} && \
+    make -j$(nproc) && \
     cp print-server /out/print-server
 
 # Use a second stage to minimize the final image

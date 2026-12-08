@@ -1,0 +1,390 @@
+#include <catch2/catch_test_macros.hpp>
+#include <map>
+#include <regex>
+#include <string>
+#include <vector>
+
+#include "print-scheduler.h"
+
+namespace {
+
+struct SubmittedJob {
+  int         queue_number;
+  std::string image_path;
+  std::string job_name;
+  int         copies;
+  int         job_id;
+};
+
+struct QueueBehavior {
+  PrinterDriver::Status status         = PrinterDriver::Status::Online;
+  int                   pending_copies = 0;
+  bool                  fail_submit    = false;
+  int                   fail_on_call = 0;  // if > 0, fail on that 1-based call
+};
+
+struct FakePrinterBackend {
+  std::vector<PrinterDriver::QueueInfo>  queues;
+  std::vector<PrinterDriver::DeviceInfo> devices;
+  std::map<int, QueueBehavior>           behaviors;
+
+  bool        fail_list_queues  = false;
+  bool        fail_list_devices = false;
+  std::string last_error        = "simulated CUPS error";
+
+  int list_queues_calls  = 0;
+  int list_devices_calls = 0;
+  int next_job_id        = 100;
+
+  std::map<int, int>        submit_attempts;
+  std::vector<SubmittedJob> submitted;
+
+  void addQueue(int queue_number, QueueBehavior behavior = {}) {
+    PrinterDriver::QueueInfo q;
+    q.name       = PrinterDriver::queueNameFor(queue_number);
+    q.device_uri = "gutenprint53+usb://canon/" + std::to_string(queue_number);
+    queues.push_back(q);
+    behaviors[queue_number] = behavior;
+  }
+
+  PrintScheduler::Backend makeBackend() {
+    PrintScheduler::Backend b;
+    b.listQueues = [this](std::vector<PrinterDriver::QueueInfo>& out) {
+      ++list_queues_calls;
+      if (fail_list_queues) return false;
+      out = queues;
+      return true;
+    };
+    b.listDevices = [this](std::vector<PrinterDriver::DeviceInfo>& out) {
+      ++list_devices_calls;
+      if (fail_list_devices) return false;
+      out = devices;
+      return true;
+    };
+    b.checkStatus = [this](const PrinterDriver& printer,
+                           const std::vector<PrinterDriver::DeviceInfo>&) {
+      auto it = behaviors.find(printer.queueNumber());
+      return it != behaviors.end() ? it->second.status
+                                   : PrinterDriver::Status::NotFound;
+    };
+    b.getPendingCopies = [this](const PrinterDriver& printer) {
+      auto it = behaviors.find(printer.queueNumber());
+      return it != behaviors.end() ? it->second.pending_copies : 0;
+    };
+    b.submitJob = [this](PrinterDriver& printer, const std::string& image_path,
+                         const std::string& job_name, int copies) {
+      int  qnum    = printer.queueNumber();
+      int  attempt = ++submit_attempts[qnum];
+      auto it      = behaviors.find(qnum);
+      if (it != behaviors.end()) {
+        if (it->second.fail_submit || (it->second.fail_on_call > 0 &&
+                                       attempt == it->second.fail_on_call)) {
+          return -1;
+        }
+      }
+      int job_id = next_job_id++;
+      submitted.push_back({qnum, image_path, job_name, copies, job_id});
+      return job_id;
+    };
+    b.lastError = [this]() { return last_error; };
+    return b;
+  }
+};
+
+}  // namespace
+
+TEST_CASE("Queue discovery filters non-standard names and sorts numerically",
+          "[PrintScheduler][discovery]") {
+  FakePrinterBackend fake;
+  fake.queues.push_back({"other-printer", "usb://x", "", false});
+  fake.queues.push_back({"print-queue-", "usb://x", "", false});
+  fake.queues.push_back({"print-queue-abc", "usb://x", "", false});
+  fake.queues.push_back({"print-queue--1", "usb://x", "", false});
+  fake.addQueue(10);
+  fake.addQueue(2);
+  fake.addQueue(1);
+
+  PrintScheduler scheduler(fake.makeBackend());
+
+  REQUIRE(fake.list_queues_calls == 1);
+  REQUIRE(scheduler.printers().size() == 3);
+  CHECK(scheduler.printers()[0].queueNumber() == 1);
+  CHECK(scheduler.printers()[1].queueNumber() == 2);
+  CHECK(scheduler.printers()[2].queueNumber() == 10);
+
+  SECTION("queues are discovered only once at construction") {
+    fake.addQueue(3);
+    auto res = scheduler.schedule("/tmp/img.png", 3);
+    REQUIRE(res.ok());
+    CHECK(fake.list_queues_calls == 1);
+    REQUIRE(res.assignments.size() == 3);
+  }
+}
+
+TEST_CASE("Discovery failure leaves zero configured queues",
+          "[PrintScheduler][discovery]") {
+  FakePrinterBackend fake;
+  fake.fail_list_queues = true;
+  fake.addQueue(1);
+
+  PrintScheduler scheduler(fake.makeBackend());
+  REQUIRE(scheduler.printers().empty());
+
+  auto res = scheduler.schedule("/tmp/img.png", 3);
+  CHECK_FALSE(res.ok());
+  CHECK(res.requested_copies == 3);
+  CHECK(res.submitted_copies == 0);
+  CHECK(res.unplaced_copies == 3);
+  CHECK(res.error == "No print queues configured");
+  CHECK(fake.list_devices_calls == 0);
+}
+
+TEST_CASE("Invalid copy counts fail immediately without scanning devices",
+          "[PrintScheduler][validation]") {
+  FakePrinterBackend fake;
+  fake.addQueue(1);
+  PrintScheduler scheduler(fake.makeBackend());
+
+  SECTION("zero copies") {
+    auto res = scheduler.schedule("/tmp/img.png", 0);
+    CHECK_FALSE(res.ok());
+    CHECK(res.requested_copies == 0);
+    CHECK(res.unplaced_copies == 0);
+    CHECK(res.error == "Invalid number of copies");
+    CHECK(fake.list_devices_calls == 0);
+  }
+
+  SECTION("negative copies") {
+    auto res = scheduler.schedule("/tmp/img.png", -5);
+    CHECK_FALSE(res.ok());
+    CHECK(res.requested_copies == -5);
+    CHECK(res.error == "Invalid number of copies");
+    CHECK(fake.list_devices_calls == 0);
+  }
+}
+
+TEST_CASE("Device scan failure aborts scheduling and surfaces CUPS error",
+          "[PrintScheduler][scan]") {
+  FakePrinterBackend fake;
+  fake.addQueue(1);
+  fake.addQueue(2);
+  fake.fail_list_devices = true;
+  fake.last_error        = "USB enumeration timed out";
+
+  PrintScheduler scheduler(fake.makeBackend());
+  auto           res = scheduler.schedule("/tmp/img.png", 4);
+
+  CHECK(fake.list_devices_calls == 1);
+  CHECK_FALSE(res.ok());
+  CHECK(res.submitted_copies == 0);
+  CHECK(res.unplaced_copies == 4);
+  CHECK(res.error == "CUPS device scan failed: USB enumeration timed out");
+  CHECK(fake.submitted.empty());
+}
+
+TEST_CASE("Scheduler performs exactly one device scan per request",
+          "[PrintScheduler][scan]") {
+  FakePrinterBackend fake;
+  fake.addQueue(1);
+  fake.addQueue(2);
+  fake.addQueue(3);
+
+  PrintScheduler scheduler(fake.makeBackend());
+  REQUIRE(scheduler.schedule("/tmp/a.png", 2).ok());
+  REQUIRE(scheduler.schedule("/tmp/b.png", 3).ok());
+
+  CHECK(fake.list_devices_calls == 2);
+}
+
+TEST_CASE("Unavailable queues are skipped and remaining queues share the load",
+          "[PrintScheduler][status]") {
+  FakePrinterBackend fake;
+  fake.addQueue(1, {PrinterDriver::Status::Online, 0});
+  fake.addQueue(2, {PrinterDriver::Status::Unplugged, 0});
+  fake.addQueue(3, {PrinterDriver::Status::Paused, 0});
+  fake.addQueue(4, {PrinterDriver::Status::RejectingJobs, 0});
+  fake.addQueue(5, {PrinterDriver::Status::NotFound, 0});
+  fake.addQueue(6, {PrinterDriver::Status::Error, 0});
+  fake.addQueue(7, {PrinterDriver::Status::Online, 0});
+
+  PrintScheduler scheduler(fake.makeBackend());
+  auto           res = scheduler.schedule("/tmp/img.png", 5);
+
+  REQUIRE(res.ok());
+  CHECK(res.submitted_copies == 5);
+  CHECK(res.unplaced_copies == 0);
+  REQUIRE(res.assignments.size() == 2);
+  CHECK(res.assignments[0].queue_number == 1);
+  CHECK(res.assignments[0].copies == 3);
+  CHECK(res.assignments[1].queue_number == 7);
+  CHECK(res.assignments[1].copies == 2);
+}
+
+TEST_CASE("All queues offline returns No printers online",
+          "[PrintScheduler][status]") {
+  FakePrinterBackend fake;
+  fake.addQueue(1, {PrinterDriver::Status::Unplugged, 0});
+  fake.addQueue(2, {PrinterDriver::Status::Paused, 0});
+
+  PrintScheduler scheduler(fake.makeBackend());
+  auto           res = scheduler.schedule("/tmp/img.png", 2);
+
+  CHECK_FALSE(res.ok());
+  CHECK(res.submitted_copies == 0);
+  CHECK(res.unplaced_copies == 2);
+  CHECK(res.error == "No printers online");
+  CHECK(res.assignments.empty());
+}
+
+TEST_CASE("Load balancing distributes copies by pending copy count",
+          "[PrintScheduler][balance]") {
+  SECTION("even split across idle queues") {
+    FakePrinterBackend fake;
+    fake.addQueue(1, {PrinterDriver::Status::Online, 0});
+    fake.addQueue(2, {PrinterDriver::Status::Online, 0});
+    fake.addQueue(3, {PrinterDriver::Status::Online, 0});
+
+    PrintScheduler scheduler(fake.makeBackend());
+    auto           res = scheduler.schedule("/tmp/img.png", 7);
+
+    REQUIRE(res.ok());
+    REQUIRE(res.assignments.size() == 3);
+    CHECK(res.assignments[0].copies == 3);
+    CHECK(res.assignments[1].copies == 2);
+    CHECK(res.assignments[2].copies == 2);
+  }
+
+  SECTION("busier queue is skipped until lighter queue catches up") {
+    FakePrinterBackend fake;
+    fake.addQueue(1, {PrinterDriver::Status::Online, 5});
+    fake.addQueue(2, {PrinterDriver::Status::Online, 0});
+
+    PrintScheduler scheduler(fake.makeBackend());
+
+    auto res1 = scheduler.schedule("/tmp/a.png", 4);
+    REQUIRE(res1.ok());
+    REQUIRE(res1.assignments.size() == 1);
+    CHECK(res1.assignments[0].queue_number == 2);
+    CHECK(res1.assignments[0].copies == 4);
+
+    auto res2 = scheduler.schedule("/tmp/b.png", 7);
+    REQUIRE(res2.ok());
+    REQUIRE(res2.assignments.size() == 2);
+    CHECK(res2.assignments[0].queue_number == 1);
+    CHECK(res2.assignments[0].copies == 1);
+    CHECK(res2.assignments[1].queue_number == 2);
+    CHECK(res2.assignments[1].copies == 6);
+  }
+
+  SECTION("pending copy query error (-1) falls back cleanly to zero load") {
+    FakePrinterBackend fake;
+    fake.addQueue(1, {PrinterDriver::Status::Online, -1});
+    fake.addQueue(2, {PrinterDriver::Status::Online, 2});
+
+    PrintScheduler scheduler(fake.makeBackend());
+    auto           res = scheduler.schedule("/tmp/img.png", 2);
+
+    REQUIRE(res.ok());
+    REQUIRE(res.assignments.size() == 1);
+    CHECK(res.assignments[0].queue_number == 1);
+    CHECK(res.assignments[0].copies == 2);
+  }
+}
+
+TEST_CASE("Submission failures roll over to remaining online queues",
+          "[PrintScheduler][rollover]") {
+  SECTION("mid-queue failure rolls forward to next online queue") {
+    FakePrinterBackend fake;
+    fake.addQueue(1, {PrinterDriver::Status::Online, 0, false});
+    fake.addQueue(2, {PrinterDriver::Status::Online, 0, true});
+    fake.addQueue(3, {PrinterDriver::Status::Online, 0, false});
+
+    PrintScheduler scheduler(fake.makeBackend());
+    auto           res = scheduler.schedule("/tmp/img.png", 6);
+
+    REQUIRE(res.ok());
+    CHECK(res.submitted_copies == 6);
+    CHECK(res.unplaced_copies == 0);
+    REQUIRE(res.assignments.size() == 2);
+    CHECK(res.assignments[0].queue_number == 1);
+    CHECK(res.assignments[0].copies == 2);
+    CHECK(res.assignments[1].queue_number == 3);
+    CHECK(res.assignments[1].copies == 4);
+  }
+
+  SECTION("tail-queue failure wraps around to first online queue") {
+    FakePrinterBackend fake;
+    fake.addQueue(1, {PrinterDriver::Status::Online, 0, false});
+    fake.addQueue(2, {PrinterDriver::Status::Online, 0, true});
+
+    PrintScheduler scheduler(fake.makeBackend());
+    auto           res = scheduler.schedule("/tmp/img.png", 4);
+
+    REQUIRE(res.ok());
+    CHECK(res.submitted_copies == 4);
+    CHECK(res.unplaced_copies == 0);
+    REQUIRE(res.assignments.size() == 2);
+    CHECK(res.assignments[0].queue_number == 1);
+    CHECK(res.assignments[0].copies == 2);
+    CHECK(res.assignments[1].queue_number == 1);
+    CHECK(res.assignments[1].copies == 2);
+  }
+
+  SECTION("all online queues rejecting fails cleanly") {
+    FakePrinterBackend fake;
+    fake.addQueue(1, {PrinterDriver::Status::Online, 0, true});
+    fake.addQueue(2, {PrinterDriver::Status::Online, 0, true});
+
+    PrintScheduler scheduler(fake.makeBackend());
+    auto           res = scheduler.schedule("/tmp/img.png", 5);
+
+    CHECK_FALSE(res.ok());
+    CHECK(res.submitted_copies == 0);
+    CHECK(res.unplaced_copies == 5);
+    CHECK(res.error == "All online printers rejected the print job");
+    CHECK(res.assignments.empty());
+  }
+
+  SECTION("partial failure reports both submitted and unplaced copies") {
+    FakePrinterBackend fake;
+    // Queue 1 succeeds on first pass, fails on wrap-around; Queue 2 always
+    // fails.
+    QueueBehavior q1;
+    q1.fail_on_call = 2;
+    fake.addQueue(1, q1);
+    fake.addQueue(2, {PrinterDriver::Status::Online, 0, true});
+
+    PrintScheduler scheduler(fake.makeBackend());
+    auto           res = scheduler.schedule("/tmp/img.png", 4);
+
+    CHECK_FALSE(res.ok());
+    CHECK(res.requested_copies == 4);
+    CHECK(res.submitted_copies == 2);
+    CHECK(res.unplaced_copies == 2);
+    CHECK(res.error == "Partial failure: some copies could not be scheduled");
+    REQUIRE(res.assignments.size() == 1);
+    CHECK(res.assignments[0].queue_number == 1);
+    CHECK(res.assignments[0].copies == 2);
+  }
+}
+
+TEST_CASE("Submitted jobs use print-job-<timestamp> naming and pass image path",
+          "[PrintScheduler][naming]") {
+  FakePrinterBackend fake;
+  fake.addQueue(1);
+  fake.addQueue(2);
+
+  PrintScheduler    scheduler(fake.makeBackend());
+  const std::string path =
+      "/mnt/sdcard/print-store/20261208-120000-001/image.png";
+  auto res = scheduler.schedule(path, 2);
+
+  REQUIRE(res.ok());
+  REQUIRE(fake.submitted.size() == 2);
+
+  const std::regex pattern("^print-job-[0-9]{8}-[0-9]{6}$");
+  CHECK(std::regex_match(fake.submitted[0].job_name, pattern));
+  CHECK(fake.submitted[0].job_name == fake.submitted[1].job_name);
+  CHECK(fake.submitted[0].image_path == path);
+  CHECK(fake.submitted[1].image_path == path);
+}

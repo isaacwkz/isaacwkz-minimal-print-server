@@ -1,6 +1,44 @@
 #pragma once
 
-void server_register_routes(void);
-void server_run(int port);
-void server_stop(void);
-void server_set_filepath(const std::string& filepath);
+#include <functional>
+#include <memory>
+#include <string>
+
+#include "print-scheduler.h"
+
+namespace httplib {
+class Server;
+struct Request;
+struct Response;
+}  // namespace httplib
+
+class HttpServer {
+ public:
+  using PrintCallback = std::function<PrintScheduler::ScheduleResult(
+      const std::string& image_path, int copies)>;
+
+  explicit HttpServer(std::string file_path, PrintCallback on_print);
+  ~HttpServer();
+
+  HttpServer(const HttpServer&)            = delete;
+  HttpServer& operator=(const HttpServer&) = delete;
+
+  bool run(int port);
+  int  bindToAnyPort(const std::string& host = "127.0.0.1");
+  bool listenAfterBind();
+  void waitUntilReady() const;
+  void stop();
+
+ private:
+  void configureServer();
+  void registerRoutes();
+  bool saveUploadedFile(const std::string& print_id,
+                        const std::string& image_data, int copies,
+                        std::string& out_image_path) const;
+  void handlePrintRequest(const httplib::Request& req,
+                          httplib::Response&      res) const;
+
+  std::unique_ptr<httplib::Server> svr_;
+  std::string                      file_path_;
+  PrintCallback                    on_print_;
+};

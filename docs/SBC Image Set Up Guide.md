@@ -111,6 +111,7 @@ sudo chroot ~/k11c-build/new-mnt /bin/bash
      htop \
      tmux \
      usbutils \
+     cups \
      i2c-tools \
      gpiod \
      vim
@@ -120,6 +121,7 @@ sudo chroot ~/k11c-build/new-mnt /bin/bash
    * `haveged` supplies early boot entropy so SSH host-key generation never blocks on Rockchip's RNG.
    * `avahi-daemon` advertises `<hostname>.local` over mDNS.
    * `chrony` runs in client-only mode to synchronize time over the internet.
+   * `cups` provide the CUPS print daemon, `lpinfo`/`lpstat` CLI tools, and runtime libraries required by `print-server`, `print-cli-client`, and Gutenprint (installing `cups` here also creates the `lpadmin` group).
 
 3. **Generate `en_US.UTF-8` locale (eliminates Perl/APT locale warnings):**
    ```bash
@@ -132,6 +134,11 @@ sudo chroot ~/k11c-build/new-mnt /bin/bash
    ```bash
    ln -sf /usr/share/zoneinfo/Asia/Singapore /etc/localtime
    echo "Asia/Singapore" > /etc/timezone
+   ```
+
+5. **Enable the CUPS printing service:**
+   ```bash
+   systemctl enable cups.service
    ```
 
 ---
@@ -174,11 +181,14 @@ ln -sfn /vendor/etc/firmware /lib/firmware
 
 ## Step 7: Create Pre-Configured User Account & `sudo` Access
 
-Create a non-root administrative user with hardware group memberships (`sudo`, `adm`, `dialout`, `plugdev`, `netdev`) and pre-installed SSH authorized keys:
+Create a non-root administrative user with hardware and CUPS administration group memberships (`sudo`, `adm`, `dialout`, `plugdev`, `netdev`, `lpadmin`) and pre-installed SSH authorized keys:
 
 ```bash
 # Create user with home directory and bash shell
-useradd -m -s /bin/bash -G sudo,adm,dialout,plugdev,netdev <user>
+useradd -m -s /bin/bash -G sudo,adm,dialout,plugdev,netdev,lpadmin <user>
+
+# If updating an existing user on a running system (log out and back in for group changes to apply):
+sudo usermod -aG lpadmin $USER
 
 # Set initial user password
 echo "<user>:your_password" | chpasswd
@@ -198,6 +208,8 @@ echo "<user> ALL=(ALL) NOPASSWD:ALL" > /etc/sudoers.d/010-<user>-nopasswd
 chmod 440 /etc/sudoers.d/010-<user>-nopasswd
 visudo -cf /etc/sudoers.d/010-<user>-nopasswd
 ```
+
+*(Note: `lpadmin` membership allows `lpinfo`, `print-cli-client`, and `print-server` to query USB printer devices and manage CUPS queues without requiring `sudo`.)*
 
 ---
 
@@ -280,6 +292,7 @@ apt install -y \
   libgpiod-dev \
   libi2c-dev \
   libudev-dev \
+  libcups2-dev \
   libusb-1.0-0-dev \
   libssl-dev
 ```
@@ -408,4 +421,9 @@ chronyc sources -v
 
 # 4. Verify C compiler toolchain
 gcc --version
+
+# 5. Verify CUPS service and non-root lpadmin access
+systemctl status cups.service --no-pager
+groups | grep lpadmin
+lpinfo -v
 ```

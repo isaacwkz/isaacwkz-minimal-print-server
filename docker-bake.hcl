@@ -1,5 +1,5 @@
 variable "HOME" {
-    default = "$HOME"
+    default = "/tmp"
 }
 
 variable "CACHE" {
@@ -36,4 +36,11 @@ target "guten-print" {
     cache-from = ["type=local,src=${CACHE}/guten-print-cache"]
     cache-to   = ["type=local,mode=max,dest=${CACHE}/guten-print-cache"]
     output     = ["${DEST}/bin/lib"]
+}
+
+target "utest" {
+    dockerfile = "docker/Dockerfile.utest"
+    cache-from = ["type=local,src=${CACHE}/utest-cache"]
+    cache-to   = ["type=local,mode=max,dest=${CACHE}/utest-cache"]
+    output     = ["type=cacheonly"]
 }

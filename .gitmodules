@@ -4,3 +4,9 @@
 [submodule "common/third-party/stb"]
 	path = common/third-party/stb
 	url = https://github.com/nothings/stb/
+[submodule "common/third-party/json"]
+	path = common/third-party/json
+	url = https://github.com/nlohmann/json
+[submodule "common/third-party/Catch2"]
+	path = common/third-party/Catch2
+	url = https://github.com/catchorg/Catch2

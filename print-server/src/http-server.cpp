@@ -1,106 +1,288 @@
+#include "http-server.h"
 
 #include <httplib.h>
 
+#include <chrono>
+#include <cstdio>
+#include <ctime>
 #include <filesystem>
 #include <fstream>
+#include <nlohmann/json.hpp>
+#include <utility>
 
 #include "common.h"
 #include "image-handler.h"
+#include "logger.h"
 
-static httplib::Server svr;
-static int             port = default_port;  // Default port
-static std::string     file_path;            // Path to save uploaded files
+namespace {
 
-bool save_uploaded_file(const std::string& print_id,
-                        const std::string& image_data, const int copies) {
-  auto save_path = file_path + "/" + print_id;
+std::string makePrintId() {
+  auto        now    = std::chrono::system_clock::now();
+  std::time_t now_t  = std::chrono::system_clock::to_time_t(now);
+  auto        millis = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    now.time_since_epoch())
+                    .count() %
+                1000;
 
-  if (!std::filesystem::create_directories(save_path)) {
-    std::cerr << "Failed to create directory: " << save_path << std::endl;
+  std::tm tm_buf{};
+  localtime_r(&now_t, &tm_buf);
+
+  char date_buf[24];
+  std::strftime(date_buf, sizeof(date_buf), "%Y%m%d-%H%M%S", &tm_buf);
+
+  char full_buf[32];
+  std::snprintf(full_buf, sizeof(full_buf), "%s-%03lld", date_buf,
+                static_cast<long long>(millis));
+  return std::string(full_buf);
+}
+
+std::string makeErrorJson(const std::string& message) {
+  nlohmann::json body = {
+      {"status", "error"},
+      {"error", message},
+  };
+  return body.dump() + "\n";
+}
+
+std::string buildPrintResponseJson(
+    const std::string& image_path, const PrintScheduler::ScheduleResult& sched) {
+  nlohmann::json jobs = nlohmann::json::array();
+  for (const auto& a : sched.assignments) {
+    jobs.push_back({
+        {"queue", PrinterDriver::queueNameFor(a.queue_number)},
+        {"queue_number", a.queue_number},
+        {"copies", a.copies},
+        {"job_id", a.job_id},
+    });
+  }
+
+  nlohmann::json body = {
+      {"status", sched.ok() ? "ok" : "error"},
+      {"image_path", image_path},
+      {"requested_copies", sched.requested_copies},
+      {"submitted_copies", sched.submitted_copies},
+      {"remaining_copies", sched.unplaced_copies},
+      {"jobs", std::move(jobs)},
+  };
+  if (!sched.error.empty()) {
+    body["error"] = sched.error;
+  }
+  return body.dump() + "\n";
+}
+
+}  // namespace
+
+HttpServer::HttpServer(std::string file_path, PrintCallback on_print)
+    : svr_(std::make_unique<httplib::Server>()),
+      file_path_(std::move(file_path)),
+      on_print_(std::move(on_print)) {
+  configureServer();
+  registerRoutes();
+}
+
+HttpServer::~HttpServer() = default;
+
+bool HttpServer::saveUploadedFile(const std::string& print_id,
+                                  const std::string& image_data, int copies,
+                                  std::string& out_image_path) const {
+  std::string     base_path = file_path_ + "/" + print_id;
+  std::string     save_path;
+  std::error_code ec;
+
+  for (int suffix = 0; suffix < 1000; ++suffix) {
+    std::string candidate =
+        suffix == 0 ? base_path : base_path + "-" + std::to_string(suffix);
+    if (std::filesystem::create_directories(candidate, ec)) {
+      save_path = std::move(candidate);
+      break;
+    }
+    if (ec) {
+      logger::error("Failed to create directory " + candidate + ": " +
+                    ec.message());
+      return false;
+    }
+  }
+
+  if (save_path.empty()) {
+    logger::error("Failed to allocate unique print directory for " + base_path);
     return false;
   }
-  std::ofstream outImageFile(save_path + "/" + image_filename.data(),
-                             std::ios::binary);
-  if (outImageFile.is_open()) {
-    outImageFile.write(image_data.data(), image_data.size());
-  } else {
-    std::cerr << "Failed to open file for writing: "
-              << save_path + "/" + image_filename.data() << std::endl;
+
+  auto          image_full_path = save_path + "/" + std::string(image_filename);
+  std::ofstream out_image_file(image_full_path, std::ios::binary);
+  if (!out_image_file.is_open()) {
+    logger::error("Failed to open file for writing: " + image_full_path);
     return false;
   }
-  std::ofstream outPrintJobFile(save_path + "/" + print_config_filename.data(),
-                                std::ios::binary);
-  if (outPrintJobFile.is_open()) {
-    outPrintJobFile << copies;
-  } else {
-    std::cerr << "Failed to open file for writing: "
-              << save_path + "/" + print_config_filename.data() << std::endl;
+  out_image_file.write(image_data.data(), image_data.size());
+  if (!out_image_file.good()) {
+    logger::error("Failed to write image file: " + image_full_path);
     return false;
   }
+
+  auto config_path = save_path + "/" + std::string(print_config_filename);
+  std::ofstream out_print_job_file(config_path, std::ios::binary);
+  if (!out_print_job_file.is_open()) {
+    logger::error("Failed to open file for writing: " + config_path);
+    return false;
+  }
+  nlohmann::json print_job = {
+      {"copies", copies},
+      {"name", ""},
+  };
+  out_print_job_file << print_job.dump(2) << "\n";
+  if (!out_print_job_file.good()) {
+    logger::error("Failed to write print config file: " + config_path);
+    return false;
+  }
+
+  out_image_path = image_full_path;
   return true;
 }
 
-void handle_print_request(const httplib::Request& req, httplib::Response& res) {
-  bool is_valid = false;
-  auto file     = req.form.get_file(form_image_field.data());
-  auto filesize = file.content.size();
-  int  copies   = 0;
+void HttpServer::handlePrintRequest(const httplib::Request& req,
+                                    httplib::Response&      res) const {
+  bool is_valid  = false;
+  auto file      = req.form.get_file(form_image_field.data());
+  auto file_size = file.content.size();
+  int  copies    = 0;
 
-  if (filesize == 0) {
+  if (file_size == 0) {
+    logger::warn("Rejected print request: no file uploaded");
     res.status = 400;
-    res.set_content("No file uploaded\n", "text/plain");
+    res.set_content(makeErrorJson("No file uploaded"), "application/json");
     return;
   }
 
-  if (!check_image_dimensions(file.content.data(), filesize, &is_valid)) {
+  if (file_size > max_image_upload_bytes) {
+    logger::warn("Rejected print request: file too large (" +
+                 std::to_string(file_size) + " bytes)");
+    res.status = 413;
+    res.set_content(makeErrorJson("Uploaded file exceeds maximum size"),
+                    "application/json");
+    return;
+  }
+
+  if (!checkImageDimensions(file.content.data(), static_cast<int>(file_size),
+                            &is_valid)) {
+    logger::warn("Rejected print request: unable to parse image");
     res.status = 400;
-    res.set_content("Unable to parse image\n", "text/plain");
+    res.set_content(makeErrorJson("Unable to parse image"), "application/json");
     return;
   }
 
   if (!is_valid) {
+    logger::warn("Rejected print request: invalid image dimensions");
     res.status = 400;
-    res.set_content("Invalid image dimensions\n", "text/plain");
+    res.set_content(makeErrorJson("Invalid image dimensions"),
+                    "application/json");
     return;
   }
 
   try {
-    copies = std::stoi(req.form.get_field(form_copies_field.data()));
-  } catch (const std::invalid_argument& e) {
+    std::string copies_str = req.form.get_field(form_copies_field.data());
+    size_t      pos        = 0;
+    copies                 = std::stoi(copies_str, &pos);
+    if (pos != copies_str.size() || copies <= 0) {
+      logger::warn("Rejected print request: invalid number of copies '" +
+                   copies_str + "'");
+      res.status = 400;
+      res.set_content(makeErrorJson("Invalid number of copies"),
+                      "application/json");
+      return;
+    }
+  } catch (const std::exception&) {
+    logger::warn("Rejected print request: missing or non-numeric copies field");
     res.status = 400;
-    res.set_content("Invalid number of copies\n", "text/plain");
+    res.set_content(makeErrorJson("Invalid number of copies"),
+                    "application/json");
     return;
   }
 
-  if (!save_uploaded_file(
-          std::to_string(req.start_time_.time_since_epoch().count()),
-          file.content, copies)) {
+  std::string saved_image_path;
+  if (!saveUploadedFile(makePrintId(), file.content, copies, saved_image_path)) {
     res.status = 500;
-    res.set_content("Failed to save print job\n", "text/plain");
+    res.set_content(makeErrorJson("Failed to save print job"),
+                    "application/json");
+    return;
   }
 
-  std::cout << "Received print request with file: " << file.filename
-            << ", size: " << filesize << " bytes" << std::endl
-            << "Number of copies: " << copies << std::endl;
+  logger::info("Received print request: file=" + file.filename +
+               ", size=" + std::to_string(file_size) +
+               " bytes, copies=" + std::to_string(copies) +
+               ", saved_path=" + saved_image_path);
 
-  res.set_content("Print request received\n", "text/plain");
+  PrintScheduler::ScheduleResult sched;
+  if (!on_print_) {
+    sched.requested_copies = copies;
+    sched.unplaced_copies  = copies;
+    sched.error            = "Print scheduler not configured";
+  } else {
+    sched = on_print_(saved_image_path, copies);
+  }
+
+  if (sched.ok()) {
+    res.status = 200;
+    logger::info("Scheduled " + std::to_string(sched.submitted_copies) +
+                 " copy/copies across " +
+                 std::to_string(sched.assignments.size()) + " queue(s)");
+  } else {
+    res.status = 503;
+    logger::error("Print scheduling failed: " + sched.error +
+                  " (image_path=" + saved_image_path + ", remaining_copies=" +
+                  std::to_string(sched.unplaced_copies) + ")");
+  }
+
+  res.set_content(buildPrintResponseJson(saved_image_path, sched),
+                  "application/json");
 }
 
-void server_register_routes(void) {
-  svr.Get("/hi", [](const httplib::Request& /*req*/, httplib::Response& res) {
-    res.set_content("Hello World!\n", "text/plain");
-  });
-
-  svr.Post(print_endpoint.data(), handle_print_request);
+void HttpServer::configureServer() {
+  svr_->set_read_timeout(30, 0);
+  svr_->set_write_timeout(15, 0);
+  svr_->set_payload_max_length(max_image_upload_bytes + 64 * 1024);
 }
 
-void server_run(int port) {
-  std::cout << "Starting server on port " << port << "..." << std::endl;
-  svr.listen("0.0.0.0", port);
+void HttpServer::registerRoutes() {
+  svr_->Get(status_endpoint.data(),
+            [](const httplib::Request& /*req*/, httplib::Response& res) {
+              nlohmann::json body = {{"status", "ok"}};
+              res.set_content(body.dump() + "\n", "application/json");
+            });
 
-  std::cout << "Server stopped " << std::endl;
+  svr_->Post(print_endpoint.data(),
+             [this](const httplib::Request& req, httplib::Response& res) {
+               handlePrintRequest(req, res);
+             });
 }
 
-void server_stop(void) { svr.stop(); }
+bool HttpServer::run(int port) {
+  logger::info("Starting HTTP server on 0.0.0.0:" + std::to_string(port));
+  bool ok = svr_->listen("0.0.0.0", port);
+  if (!ok) {
+    logger::error("HTTP server failed to listen on 0.0.0.0:" +
+                  std::to_string(port));
+  } else {
+    logger::info("HTTP server stopped");
+  }
+  return ok;
+}
 
-void server_set_filepath(const std::string& filepath) { file_path = filepath; }
+int HttpServer::bindToAnyPort(const std::string& host) {
+  return svr_->bind_to_any_port(host);
+}
+
+bool HttpServer::listenAfterBind() {
+  logger::info("Starting HTTP server on bound socket");
+  bool ok = svr_->listen_after_bind();
+  if (!ok) {
+    logger::error("HTTP server failed while listening on bound socket");
+  } else {
+    logger::info("HTTP server stopped");
+  }
+  return ok;
+}
+
+void HttpServer::waitUntilReady() const { svr_->wait_until_ready(); }
+
+void HttpServer::stop() { svr_->stop(); }

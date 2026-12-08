@@ -1,0 +1,14 @@
+[Unit]
+Description=Print Server
+After=network-online.target cups.service mount-sdcard.service
+Wants=network-online.target cups.service mount-sdcard.service
+
+[Service]
+Type=simple
+User=@USER@
+ExecStart=@HOME@/bin/print-server
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

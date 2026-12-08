@@ -20,7 +20,8 @@ RUN apt-get update && apt-get install -y \
 
 # Copy the source code into the container
 COPY ./print-cli-client /code
-COPY ./common /code/common
+COPY ./common/include /code/common/include
+COPY ./common/src /code/common/src
 
 # Create output directory
 RUN mkdir -p /out
@@ -29,7 +30,7 @@ RUN mkdir -p /out
 WORKDIR /code
 RUN mkdir -p out && cd out && \
     cmake .. && \
-    make -j${nproc} && \
+    make -j$(nproc) && \
     cp print-cli-client /out/print-cli-client
 
 # Use a second stage to minimize the final image

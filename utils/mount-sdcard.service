@@ -1,0 +1,12 @@
+[Unit]
+Description=Mount SD card for print server
+After=local-fs.target
+Before=print-server.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=@HOME@/bin/mount-sdcard.sh
+
+[Install]
+WantedBy=multi-user.target
