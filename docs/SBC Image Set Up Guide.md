@@ -285,7 +285,6 @@ apt install -y \
   pkg-config \
   gdb \
   strace \
-  ltrace \
   valgrind \
   git \
   linux-libc-dev \

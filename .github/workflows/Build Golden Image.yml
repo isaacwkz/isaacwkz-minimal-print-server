@@ -1,0 +1,92 @@
+name: Build Golden Image
+
+on:
+  workflow_dispatch:
+    inputs:
+      timezone:
+        description: Target SBC timezone
+        required: false
+        default: Asia/Singapore
+        type: string
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    environment: golden-image
+    permissions:
+      contents: read
+
+    steps:
+      - name: Validate required secrets
+        env:
+          SBC_USER: ${{ secrets.SBC_USER }}
+          SBC_PASSWORD: ${{ secrets.SBC_PASSWORD }}
+          SBC_SSH_PUBKEY: ${{ secrets.SBC_SSH_PUBKEY }}
+          SBC_HOSTNAME: ${{ secrets.SBC_HOSTNAME }}
+          IMAGE_PASSPHRASE: ${{ secrets.IMAGE_PASSPHRASE }}
+        run: |
+          for var in SBC_USER SBC_PASSWORD SBC_SSH_PUBKEY SBC_HOSTNAME IMAGE_PASSPHRASE; do
+            if [ -z "${!var:-}" ]; then
+              echo "Error: repository/environment secret '${var}' is not set." >&2
+              exit 1
+            fi
+          done
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up QEMU (arm64 binfmt)
+        uses: docker/setup-qemu-action@v3
+        with:
+          platforms: arm64
+
+      - name: Install host image-building dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            debootstrap \
+            e2fsprogs \
+            xz-utils \
+            gnupg
+
+      - name: Build and shrink Debian 12 arm64 golden image
+        env:
+          SBC_USER: ${{ secrets.SBC_USER }}
+          SBC_PASSWORD: ${{ secrets.SBC_PASSWORD }}
+          SBC_SSH_PUBKEY: ${{ secrets.SBC_SSH_PUBKEY }}
+          SBC_HOSTNAME: ${{ secrets.SBC_HOSTNAME }}
+          SBC_TIMEZONE: ${{ inputs.timezone }}
+          OUTPUT_DIR: ${{ github.workspace }}/output
+        run: |
+          mkdir -p "${OUTPUT_DIR}"
+          sudo env \
+            "SBC_USER=${SBC_USER}" \
+            "SBC_PASSWORD=${SBC_PASSWORD}" \
+            "SBC_SSH_PUBKEY=${SBC_SSH_PUBKEY}" \
+            "SBC_HOSTNAME=${SBC_HOSTNAME}" \
+            "SBC_TIMEZONE=${SBC_TIMEZONE}" \
+            "OUTPUT_DIR=${OUTPUT_DIR}" \
+            ./utils/build-golden-image.sh
+
+      - name: Encrypt compressed image (AES-256)
+        env:
+          IMAGE_PASSPHRASE: ${{ secrets.IMAGE_PASSPHRASE }}
+        run: |
+          gpg --batch --yes --symmetric --cipher-algo AES256 \
+            --s2k-digest-algo SHA512 --s2k-mode 3 --s2k-count 65011712 \
+            --passphrase-fd 3 \
+            -o output/debian12-rootfs.img.xz.gpg \
+            output/debian12-rootfs.img.xz \
+            3<<<"${IMAGE_PASSPHRASE}"
+          rm -f output/debian12-rootfs.img.xz
+          (cd output && sha256sum debian12-rootfs.img.xz.gpg > debian12-rootfs.img.xz.gpg.sha256)
+
+      - name: Upload encrypted golden image
+        uses: actions/upload-artifact@v4
+        with:
+          name: debian12-rootfs-arm64-encrypted
+          path: |
+            output/debian12-rootfs.img.xz.gpg
+            output/debian12-rootfs.img.xz.gpg.sha256
+          retention-days: 7
+          if-no-files-found: error
