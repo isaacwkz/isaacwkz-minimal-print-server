@@ -92,8 +92,10 @@ std::string readFileBytes(const std::filesystem::path& path) {
 
 class RunningServer {
  public:
-  RunningServer(std::string storage_path, HttpServer::PrintCallback on_print)
-      : server_(std::move(storage_path), std::move(on_print)) {
+  RunningServer(std::string storage_path, HttpServer::PrintCallback on_print,
+                HttpServer::StatusCallback on_status = {})
+      : server_(std::move(storage_path), std::move(on_print),
+                std::move(on_status)) {
     port_ = server_.bindToAnyPort("127.0.0.1");
     REQUIRE(port_ > 0);
     thread_ = std::thread([this]() { server_.listenAfterBind(); });
@@ -131,16 +133,86 @@ nlohmann::json parseJsonResponse(const httplib::Response& res) {
 }  // namespace
 
 TEST_CASE("GET /status returns ok JSON", "[HttpServer][status]") {
-  TempDir       dir;
-  RunningServer srv(dir.pathString(), {});
-  auto          cli = srv.makeClient();
+  TempDir dir;
 
-  auto res = cli.Get(status_endpoint.data());
-  REQUIRE(res);
-  CHECK(res->status == 200);
+  SECTION("unset status callback returns ok with empty queues") {
+    RunningServer srv(dir.pathString(), {});
+    auto          cli = srv.makeClient();
 
-  auto body = parseJsonResponse(*res);
-  CHECK(body["status"] == "ok");
+    auto res = cli.Get(status_endpoint.data());
+    REQUIRE(res);
+    CHECK(res->status == 200);
+
+    auto body = parseJsonResponse(*res);
+    CHECK(body["status"] == "ok");
+    CHECK(body["pending_jobs"] == 0);
+    CHECK(body["completed_jobs"] == 0);
+    CHECK(body["queues"].is_array());
+    CHECK(body["queues"].empty());
+    CHECK_FALSE(body.contains("error"));
+  }
+
+  SECTION("configured status callback reports queues and job counts") {
+    RunningServer srv(dir.pathString(), {}, []() {
+      PrintScheduler::StatusResult status;
+      status.total_pending_jobs   = 4;
+      status.total_completed_jobs = 19;
+      status.queues               = {
+          {"print-queue-1", 1, PrinterDriver::Status::Online, 2, 7},
+          {"print-queue-2", 2, PrinterDriver::Status::Printing, 1, 7},
+          {"print-queue-3", 3, PrinterDriver::Status::Paused, 1, 5},
+      };
+      return status;
+    });
+    auto cli = srv.makeClient();
+
+    auto res = cli.Get(status_endpoint.data());
+    REQUIRE(res);
+    CHECK(res->status == 200);
+
+    auto body = parseJsonResponse(*res);
+    CHECK(body["status"] == "ok");
+    CHECK(body["pending_jobs"] == 4);
+    CHECK(body["completed_jobs"] == 19);
+    REQUIRE(body["queues"].size() == 3);
+
+    CHECK(body["queues"][0]["queue"] == "print-queue-1");
+    CHECK(body["queues"][0]["queue_number"] == 1);
+    CHECK(body["queues"][0]["status"] == "online");
+    CHECK(body["queues"][0]["pending_jobs"] == 2);
+    CHECK(body["queues"][0]["completed_jobs"] == 7);
+
+    CHECK(body["queues"][1]["queue"] == "print-queue-2");
+    CHECK(body["queues"][1]["queue_number"] == 2);
+    CHECK(body["queues"][1]["status"] == "printing");
+    CHECK(body["queues"][1]["pending_jobs"] == 1);
+    CHECK(body["queues"][1]["completed_jobs"] == 7);
+
+    CHECK(body["queues"][2]["queue"] == "print-queue-3");
+    CHECK(body["queues"][2]["queue_number"] == 3);
+    CHECK(body["queues"][2]["status"] == "queue paused/stopped");
+    CHECK(body["queues"][2]["pending_jobs"] == 1);
+    CHECK(body["queues"][2]["completed_jobs"] == 5);
+  }
+
+  SECTION("status query error returns 503 with error JSON") {
+    RunningServer srv(dir.pathString(), {}, []() {
+      PrintScheduler::StatusResult status;
+      status.error = "CUPS device scan failed: timeout";
+      return status;
+    });
+    auto cli = srv.makeClient();
+
+    auto res = cli.Get(status_endpoint.data());
+    REQUIRE(res);
+    CHECK(res->status == 503);
+
+    auto body = parseJsonResponse(*res);
+    CHECK(body["status"] == "error");
+    CHECK(body["error"] == "CUPS device scan failed: timeout");
+    CHECK(body["queues"].is_array());
+    CHECK(body["queues"].empty());
+  }
 }
 
 TEST_CASE("POST /print rejects missing or empty image upload with 400",

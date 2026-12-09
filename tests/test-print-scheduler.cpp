@@ -20,7 +20,9 @@ struct QueueBehavior {
   PrinterDriver::Status status         = PrinterDriver::Status::Online;
   int                   pending_copies = 0;
   bool                  fail_submit    = false;
-  int                   fail_on_call = 0;  // if > 0, fail on that 1-based call
+  int                   fail_on_call   = 0;  // if > 0, fail on that 1-based call
+  int                   pending_jobs   = 0;
+  int                   completed_jobs = 0;
 };
 
 struct FakePrinterBackend {
@@ -70,6 +72,14 @@ struct FakePrinterBackend {
     b.getPendingCopies = [this](const PrinterDriver& printer) {
       auto it = behaviors.find(printer.queueNumber());
       return it != behaviors.end() ? it->second.pending_copies : 0;
+    };
+    b.getPendingJobs = [this](const PrinterDriver& printer) {
+      auto it = behaviors.find(printer.queueNumber());
+      return it != behaviors.end() ? it->second.pending_jobs : 0;
+    };
+    b.getCompletedJobs = [this](const PrinterDriver& printer) {
+      auto it = behaviors.find(printer.queueNumber());
+      return it != behaviors.end() ? it->second.completed_jobs : 0;
     };
     b.submitJob = [this](PrinterDriver& printer, const std::string& image_path,
                          const std::string& job_name, int copies) {
@@ -298,6 +308,22 @@ TEST_CASE("Load balancing distributes copies by pending copy count",
     CHECK(counts2[2] == 6);
   }
 
+  SECTION("actively printing queue remains available for scheduling") {
+    FakePrinterBackend fake;
+    fake.addQueue(1, {PrinterDriver::Status::Printing, 2});
+    fake.addQueue(2, {PrinterDriver::Status::Online, 0});
+
+    PrintScheduler scheduler(fake.makeBackend());
+    auto           res = scheduler.schedule("/tmp/img.png", 4);
+
+    REQUIRE(res.ok());
+    REQUIRE(res.assignments.size() == 4);
+    CHECK(allSubmittedSingleCopy(fake));
+    auto counts = copiesPerQueue(res);
+    CHECK(counts[1] == 1);
+    CHECK(counts[2] == 3);
+  }
+
   SECTION("pending copy query error (-1) falls back cleanly to zero load") {
     FakePrinterBackend fake;
     fake.addQueue(1, {PrinterDriver::Status::Online, -1});
@@ -435,4 +461,91 @@ TEST_CASE("Submitted jobs use print-job-<timestamp> naming and pass image path",
   CHECK(fake.submitted[0].job_name == fake.submitted[1].job_name);
   CHECK(fake.submitted[0].image_path == path);
   CHECK(fake.submitted[1].image_path == path);
+}
+
+TEST_CASE("getStatus reports queue statuses and job counts",
+          "[PrintScheduler][status-report]") {
+  SECTION("no configured queues") {
+    FakePrinterBackend fake;
+    PrintScheduler     scheduler(fake.makeBackend());
+
+    auto res = scheduler.getStatus();
+    CHECK(res.ok());
+    CHECK(res.queues.empty());
+    CHECK(res.total_pending_jobs == 0);
+    CHECK(res.total_completed_jobs == 0);
+    CHECK(fake.list_devices_calls == 0);
+  }
+
+  SECTION("reports mixed queue statuses and sums pending and completed jobs") {
+    FakePrinterBackend fake;
+    fake.addQueue(1, {PrinterDriver::Status::Online, 0, false, 0, 2, 10});
+    fake.addQueue(2, {PrinterDriver::Status::Printing, 0, false, 0, 1, 7});
+    fake.addQueue(3, {PrinterDriver::Status::Paused, 0, false, 0, 1, 5});
+    fake.addQueue(4, {PrinterDriver::Status::Unplugged, 0, false, 0, 0, 3});
+
+    PrintScheduler scheduler(fake.makeBackend());
+    auto           res = scheduler.getStatus();
+
+    REQUIRE(res.ok());
+    CHECK(fake.list_devices_calls == 1);
+    REQUIRE(res.queues.size() == 4);
+    CHECK(res.total_pending_jobs == 4);
+    CHECK(res.total_completed_jobs == 25);
+
+    CHECK(res.queues[0].queue_name == "print-queue-1");
+    CHECK(res.queues[0].queue_number == 1);
+    CHECK(res.queues[0].status == PrinterDriver::Status::Online);
+    CHECK(res.queues[0].pending_jobs == 2);
+    CHECK(res.queues[0].completed_jobs == 10);
+
+    CHECK(res.queues[1].queue_name == "print-queue-2");
+    CHECK(res.queues[1].queue_number == 2);
+    CHECK(res.queues[1].status == PrinterDriver::Status::Printing);
+    CHECK(res.queues[1].pending_jobs == 1);
+    CHECK(res.queues[1].completed_jobs == 7);
+
+    CHECK(res.queues[2].queue_name == "print-queue-3");
+    CHECK(res.queues[2].queue_number == 3);
+    CHECK(res.queues[2].status == PrinterDriver::Status::Paused);
+    CHECK(res.queues[2].pending_jobs == 1);
+    CHECK(res.queues[2].completed_jobs == 5);
+
+    CHECK(res.queues[3].queue_name == "print-queue-4");
+    CHECK(res.queues[3].queue_number == 4);
+    CHECK(res.queues[3].status == PrinterDriver::Status::Unplugged);
+    CHECK(res.queues[3].pending_jobs == 0);
+    CHECK(res.queues[3].completed_jobs == 3);
+  }
+
+  SECTION("device scan failure returns error") {
+    FakePrinterBackend fake;
+    fake.addQueue(1);
+    fake.fail_list_devices = true;
+
+    PrintScheduler scheduler(fake.makeBackend());
+    auto           res = scheduler.getStatus();
+
+    CHECK_FALSE(res.ok());
+    CHECK(res.queues.empty());
+    CHECK(res.error.find("CUPS device scan failed") != std::string::npos);
+  }
+
+  SECTION("negative job counts from query errors are preserved per queue and excluded from totals") {
+    FakePrinterBackend fake;
+    fake.addQueue(1, {PrinterDriver::Status::Online, 0, false, 0, -1, -1});
+    fake.addQueue(2, {PrinterDriver::Status::Online, 0, false, 0, 2, 4});
+
+    PrintScheduler scheduler(fake.makeBackend());
+    auto           res = scheduler.getStatus();
+
+    REQUIRE(res.ok());
+    REQUIRE(res.queues.size() == 2);
+    CHECK(res.queues[0].pending_jobs == -1);
+    CHECK(res.queues[0].completed_jobs == -1);
+    CHECK(res.queues[1].pending_jobs == 2);
+    CHECK(res.queues[1].completed_jobs == 4);
+    CHECK(res.total_pending_jobs == 2);
+    CHECK(res.total_completed_jobs == 4);
+  }
 }

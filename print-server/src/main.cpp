@@ -82,9 +82,11 @@ int main(int argc, char* argv[]) {
 
   PrintScheduler scheduler;
   HttpServer     server(
-      file_path, [&scheduler](const std::string& image_path, int copies) {
+      file_path,
+      [&scheduler](const std::string& image_path, int copies) {
         return scheduler.schedule(image_path, copies);
-      });
+      },
+      [&scheduler]() { return scheduler.getStatus(); });
 
   /* Catch Ctrl-C and pkill signals */
   g_active_server.store(&server);

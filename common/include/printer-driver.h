@@ -31,6 +31,7 @@ class PrinterDriver {
   // Availability status of a print queue.
   enum class Status {
     Online,
+    Printing,
     Unplugged,
     Paused,
     RejectingJobs,
@@ -39,6 +40,7 @@ class PrinterDriver {
   };
 
   static std::string statusToString(Status status);
+  static bool        isAvailable(Status status);
 
   // A printer device detected by CUPS (not necessarily in a queue yet).
   struct DeviceInfo {
@@ -109,6 +111,10 @@ class PrinterDriver {
   // Returns the total number of remaining copies across all active
   // (pending/held/processing) jobs on this queue, or -1 on failure.
   int getPendingCopyCount() const;
+
+  // Returns the number of completed jobs (IPP_JSTATE_COMPLETED) on this
+  // queue, or -1 on failure.
+  int getCompletedJobCount() const;
 
   // Reason for the most recent failure on this thread (from CUPS).
   static std::string lastError();

@@ -41,6 +41,12 @@ PrintScheduler::Backend PrintScheduler::defaultBackend() {
   b.getPendingCopies = [](const PrinterDriver& printer) {
     return printer.getPendingCopyCount();
   };
+  b.getPendingJobs = [](const PrinterDriver& printer) {
+    return printer.getPendingJobCount();
+  };
+  b.getCompletedJobs = [](const PrinterDriver& printer) {
+    return printer.getCompletedJobCount();
+  };
   b.submitJob = [](PrinterDriver& printer, const std::string& image_path,
                    const std::string& job_name, int copies) {
     return printer.submitPrintJob(image_path, job_name, copies);
@@ -134,7 +140,7 @@ PrintScheduler::ScheduleResult PrintScheduler::schedule(
   std::vector<size_t> online;  // indices into printers_, in queue order
   for (size_t i = 0; i < printers_.size(); ++i) {
     PrinterDriver::Status status = backend_.checkStatus(printers_[i], devices);
-    if (status == PrinterDriver::Status::Online) {
+    if (PrinterDriver::isAvailable(status)) {
       online.push_back(i);
     } else {
       std::string reason = PrinterDriver::statusToString(status);
@@ -202,6 +208,42 @@ PrintScheduler::ScheduleResult PrintScheduler::schedule(
     logger::error(result.error + " (unplaced=" +
                   std::to_string(result.unplaced_copies) + "/" +
                   std::to_string(copies) + ", image_path=" + image_path + ")");
+  }
+
+  return result;
+}
+
+PrintScheduler::StatusResult PrintScheduler::getStatus() const {
+  PrinterDriver::ScopedLock lock;
+
+  StatusResult result;
+  if (printers_.empty()) {
+    return result;
+  }
+
+  std::vector<PrinterDriver::DeviceInfo> devices;
+  if (!backend_.listDevices(devices)) {
+    result.error = "CUPS device scan failed: " + backend_.lastError();
+    logger::error(result.error);
+    return result;
+  }
+
+  result.queues.reserve(printers_.size());
+  for (const auto& printer : printers_) {
+    QueueStatus qs;
+    qs.queue_name     = printer.queueName();
+    qs.queue_number   = printer.queueNumber();
+    qs.status         = backend_.checkStatus(printer, devices);
+    qs.pending_jobs   = backend_.getPendingJobs ? backend_.getPendingJobs(printer) : -1;
+    qs.completed_jobs = backend_.getCompletedJobs ? backend_.getCompletedJobs(printer) : -1;
+
+    if (qs.pending_jobs > 0) {
+      result.total_pending_jobs += qs.pending_jobs;
+    }
+    if (qs.completed_jobs > 0) {
+      result.total_completed_jobs += qs.completed_jobs;
+    }
+    result.queues.push_back(std::move(qs));
   }
 
   return result;

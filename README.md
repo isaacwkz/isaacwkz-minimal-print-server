@@ -100,7 +100,7 @@ Connect and power on your Canon SELPHY CP1500 printer(s) via USB, SSH into the S
 
   ```bash
   curl http://<sbc-ip>:8080/status
-  # Expected: {"status":"ok"}
+  # Returns JSON with server status, total pending/completed job counts, and per-queue status/counts
   ```
 
 - **Check services and logs on the SBC:**

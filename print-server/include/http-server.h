@@ -16,8 +16,10 @@ class HttpServer {
  public:
   using PrintCallback = std::function<PrintScheduler::ScheduleResult(
       const std::string& image_path, int copies)>;
+  using StatusCallback = std::function<PrintScheduler::StatusResult()>;
 
-  explicit HttpServer(std::string file_path, PrintCallback on_print);
+  explicit HttpServer(std::string file_path, PrintCallback on_print,
+                      StatusCallback on_status = {});
   ~HttpServer();
 
   HttpServer(const HttpServer&)            = delete;
@@ -35,10 +37,13 @@ class HttpServer {
   bool saveUploadedFile(const std::string& print_id,
                         const std::string& image_data, int copies,
                         std::string& out_image_path) const;
+  void handleStatusRequest(const httplib::Request& req,
+                           httplib::Response&      res) const;
   void handlePrintRequest(const httplib::Request& req,
                           httplib::Response&      res) const;
 
   std::unique_ptr<httplib::Server> svr_;
   std::string                      file_path_;
   PrintCallback                    on_print_;
+  StatusCallback                   on_status_;
 };

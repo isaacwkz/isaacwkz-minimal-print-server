@@ -24,6 +24,8 @@ class PrintScheduler {
         const PrinterDriver&, const std::vector<PrinterDriver::DeviceInfo>&)>
                                                                  checkStatus;
     std::function<int(const PrinterDriver&)>                     getPendingCopies;
+    std::function<int(const PrinterDriver&)>                     getPendingJobs;
+    std::function<int(const PrinterDriver&)>                     getCompletedJobs;
     std::function<int(PrinterDriver&, const std::string&, const std::string&,
                       int)>
                                                                  submitJob;
@@ -49,6 +51,25 @@ class PrintScheduler {
     bool ok() const { return unplaced_copies == 0 && error.empty(); }
   };
 
+  // Snapshot of a single configured print queue's status and job counts.
+  struct QueueStatus {
+    std::string           queue_name;
+    int                   queue_number   = 0;
+    PrinterDriver::Status status         = PrinterDriver::Status::Error;
+    int                   pending_jobs   = -1;  // -1 if query failed
+    int                   completed_jobs = -1;  // -1 if query failed
+  };
+
+  // Overall status snapshot across all discovered print queues.
+  struct StatusResult {
+    std::vector<QueueStatus> queues;
+    int                      total_pending_jobs   = 0;
+    int                      total_completed_jobs = 0;
+    std::string              error;
+
+    bool ok() const { return error.empty(); }
+  };
+
   // Discovers the standard queues configured in CUPS.
   PrintScheduler();
   explicit PrintScheduler(Backend backend);
@@ -57,6 +78,9 @@ class PrintScheduler {
 
   // Splits `copies` of `image_path` across online queues and submits them.
   ScheduleResult schedule(const std::string& image_path, int copies);
+
+  // Returns status and pending/completed job counts across discovered queues.
+  StatusResult getStatus() const;
 
   const std::vector<PrinterDriver>& printers() const { return printers_; }
 

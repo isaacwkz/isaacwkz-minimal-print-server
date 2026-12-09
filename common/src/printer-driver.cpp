@@ -3,6 +3,7 @@
 #include <cups/cups.h>
 
 #include <algorithm>
+#include <string_view>
 #include <utility>
 
 #include "common.h"
@@ -62,6 +63,8 @@ std::string PrinterDriver::statusToString(Status status) {
   switch (status) {
     case Status::Online:
       return "online";
+    case Status::Printing:
+      return "printing";
     case Status::Unplugged:
       return "USB device unplugged";
     case Status::Paused:
@@ -74,6 +77,10 @@ std::string PrinterDriver::statusToString(Status status) {
       return "CUPS query error";
   }
   return "unknown";
+}
+
+bool PrinterDriver::isAvailable(Status status) {
+  return status == Status::Online || status == Status::Printing;
 }
 
 std::string PrinterDriver::queueNameFor(int queue_number) {
@@ -369,6 +376,35 @@ int PrinterDriver::getPendingJobCount() const {
   return num_jobs;
 }
 
+int PrinterDriver::getCompletedJobCount() const {
+  ScopedLock     lock;
+  CupsConnection conn;
+  if (conn.http == nullptr) {
+    setLastError(
+        "Failed to connect to CUPS server (timeout or daemon unavailable)");
+    return -1;
+  }
+
+  cups_job_t* jobs     = nullptr;
+  int         num_jobs = cupsGetJobs2(conn.http, &jobs, queue_name_.c_str(), 0,
+                                      CUPS_WHICHJOBS_COMPLETED);
+  if (num_jobs < 0) {
+    setLastErrorFromCups();
+    return -1;
+  }
+
+  int completed = 0;
+  for (int i = 0; i < num_jobs; ++i) {
+    if (jobs[i].state == IPP_JSTATE_COMPLETED) {
+      ++completed;
+    }
+  }
+
+  cupsFreeJobs(num_jobs, jobs);
+  clearLastError();
+  return completed;
+}
+
 int PrinterDriver::getPendingCopyCount() const {
   ScopedLock     lock;
   CupsConnection conn;
@@ -460,9 +496,10 @@ PrinterDriver::Status PrinterDriver::checkStatus(
   ippAddString(request, IPP_TAG_OPERATION, IPP_TAG_URI, "printer-uri", nullptr,
                printer_uri.c_str());
   const char* req_attrs[] = {"device-uri", "printer-state",
+                             "printer-state-reasons",
                              "printer-is-accepting-jobs"};
   ippAddStrings(request, IPP_TAG_OPERATION, IPP_TAG_KEYWORD,
-                "requested-attributes", 3, nullptr, req_attrs);
+                "requested-attributes", 4, nullptr, req_attrs);
 
   ipp_t* response = cupsDoRequest(conn.http, request, "/");
   if (response == nullptr) {
@@ -484,8 +521,9 @@ PrinterDriver::Status PrinterDriver::checkStatus(
 
   ipp_attribute_t* state_attr =
       ippFindAttribute(response, "printer-state", IPP_TAG_ENUM);
-  if (state_attr != nullptr &&
-      ippGetInteger(state_attr, 0) == IPP_PRINTER_STOPPED) {
+  const int printer_state =
+      state_attr != nullptr ? ippGetInteger(state_attr, 0) : IPP_PRINTER_IDLE;
+  if (printer_state == IPP_PRINTER_STOPPED) {
     ippDelete(response);
     clearLastError();
     return Status::Paused;
@@ -497,6 +535,30 @@ PrinterDriver::Status PrinterDriver::checkStatus(
     ippDelete(response);
     clearLastError();
     return Status::RejectingJobs;
+  }
+
+  // While a job is actively printing, gutenprint53+usb holds an exclusive claim
+  // on the USB interface so CUPS_GET_DEVICES temporarily omits the printer.
+  if (printer_state == IPP_PRINTER_PROCESSING) {
+    bool             offline    = false;
+    ipp_attribute_t* reasons    = ippFindAttribute(
+        response, "printer-state-reasons", IPP_TAG_KEYWORD);
+    if (reasons != nullptr) {
+      constexpr std::string_view offline_prefix = "offline-report";
+      const int                  count          = ippGetCount(reasons);
+      for (int i = 0; i < count; ++i) {
+        const char* r = ippGetString(reasons, i, nullptr);
+        if (r != nullptr &&
+            std::string_view(r).compare(0, offline_prefix.size(),
+                                        offline_prefix) == 0) {
+          offline = true;
+          break;
+        }
+      }
+    }
+    ippDelete(response);
+    clearLastError();
+    return offline ? Status::Unplugged : Status::Printing;
   }
 
   ipp_attribute_t* uri_attr =
@@ -520,5 +582,5 @@ PrinterDriver::Status PrinterDriver::checkStatus(
 }
 
 bool PrinterDriver::isOnline(const std::vector<DeviceInfo>& devices) const {
-  return checkStatus(devices) == Status::Online;
+  return isAvailable(checkStatus(devices));
 }

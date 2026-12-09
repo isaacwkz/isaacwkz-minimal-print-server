@@ -70,12 +70,39 @@ std::string buildPrintResponseJson(
   return body.dump() + "\n";
 }
 
+std::string buildStatusResponseJson(
+    const PrintScheduler::StatusResult& status_res) {
+  nlohmann::json queues = nlohmann::json::array();
+  for (const auto& q : status_res.queues) {
+    queues.push_back({
+        {"queue", q.queue_name},
+        {"queue_number", q.queue_number},
+        {"status", PrinterDriver::statusToString(q.status)},
+        {"pending_jobs", q.pending_jobs},
+        {"completed_jobs", q.completed_jobs},
+    });
+  }
+
+  nlohmann::json body = {
+      {"status", status_res.ok() ? "ok" : "error"},
+      {"pending_jobs", status_res.total_pending_jobs},
+      {"completed_jobs", status_res.total_completed_jobs},
+      {"queues", std::move(queues)},
+  };
+  if (!status_res.error.empty()) {
+    body["error"] = status_res.error;
+  }
+  return body.dump() + "\n";
+}
+
 }  // namespace
 
-HttpServer::HttpServer(std::string file_path, PrintCallback on_print)
+HttpServer::HttpServer(std::string file_path, PrintCallback on_print,
+                       StatusCallback on_status)
     : svr_(std::make_unique<httplib::Server>()),
       file_path_(std::move(file_path)),
-      on_print_(std::move(on_print)) {
+      on_print_(std::move(on_print)),
+      on_status_(std::move(on_status)) {
   configureServer();
   registerRoutes();
 }
@@ -237,6 +264,23 @@ void HttpServer::handlePrintRequest(const httplib::Request& req,
                   "application/json");
 }
 
+void HttpServer::handleStatusRequest(const httplib::Request& /*req*/,
+                                     httplib::Response& res) const {
+  PrintScheduler::StatusResult status_res;
+  if (on_status_) {
+    status_res = on_status_();
+  }
+
+  if (status_res.ok()) {
+    res.status = 200;
+  } else {
+    res.status = 503;
+    logger::error("Status query failed: " + status_res.error);
+  }
+
+  res.set_content(buildStatusResponseJson(status_res), "application/json");
+}
+
 void HttpServer::configureServer() {
   svr_->set_read_timeout(30, 0);
   svr_->set_write_timeout(15, 0);
@@ -245,9 +289,8 @@ void HttpServer::configureServer() {
 
 void HttpServer::registerRoutes() {
   svr_->Get(status_endpoint.data(),
-            [](const httplib::Request& /*req*/, httplib::Response& res) {
-              nlohmann::json body = {{"status", "ok"}};
-              res.set_content(body.dump() + "\n", "application/json");
+            [this](const httplib::Request& req, httplib::Response& res) {
+              handleStatusRequest(req, res);
             });
 
   svr_->Post(print_endpoint.data(),
