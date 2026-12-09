@@ -47,6 +47,7 @@ void printUsage(const char* prog_name) {
             << "N (requires -d)\n"
             << "  -r NAME       Remove CUPS queue by full name (e.g. "
             << printer_queue_name << "1)\n"
+            << "  -e N          Enable/resume " << printer_queue_name << "N\n"
             << "  -p N          Print image on " << printer_queue_name
             << "N (requires -i, optional -n)\n"
             << "  -c N          Show pending copy count on "
@@ -59,6 +60,7 @@ void printUsage(const char* prog_name) {
             << "Examples:\n"
             << "  " << prog_name << " -l\n"
             << "  " << prog_name << " -a 1 -d \"gutenprint53+usb://...\"\n"
+            << "  " << prog_name << " -e 1\n"
             << "  " << prog_name
             << " -p 1 -i /mnt/sdcard/print-store/.../image.png -n 2\n"
             << "  " << prog_name << " -r old-queue-name\n";
@@ -78,7 +80,7 @@ int main(int argc, char* argv[]) {
   bool        remove_printer = false;
   bool        print          = false;
 
-  while ((opt = getopt(argc, argv, "a:r:d:i:p:n:c:qlh")) != -1) {
+  while ((opt = getopt(argc, argv, "a:r:e:d:i:p:n:c:qlh")) != -1) {
     switch (opt) {
       case 'a':
         queue_number = parseQueueNumber(optarg);
@@ -89,6 +91,17 @@ int main(int argc, char* argv[]) {
         remove_queue_name = optarg;
         remove_printer    = true;
         break;
+      case 'e': {
+        int queue = parseQueueNumber(optarg);
+        if (queue < 0) return 1;
+        PrinterDriver driver(queue);
+        if (!driver.enableQueue()) {
+          printError("Failed to enable " + driver.queueName());
+          return 1;
+        }
+        std::cout << "Enabled " << driver.queueName() << std::endl;
+        return 0;
+      }
       case 'd':
         dev_path = optarg;
         std::cout << "Using device path: " << dev_path << std::endl;
@@ -164,12 +177,14 @@ int main(int argc, char* argv[]) {
       return 1;
     }
     PrinterDriver driver(queue_number);
-    auto          job_id = driver.submitPrintJob(image_path, job_title, copies);
-    if (job_id < 0) {
-      printError("Failed to submit print job to " + driver.queueName());
-      return 1;
+    for (int c = 0; c < copies; ++c) {
+      auto job_id = driver.submitPrintJob(image_path, job_title, 1);
+      if (job_id < 0) {
+        printError("Failed to submit print job to " + driver.queueName());
+        return 1;
+      }
+      std::cout << "Started print job: " << job_id << std::endl;
     }
-    std::cout << "Started print job: " << job_id << std::endl;
     return 0;
   }
 

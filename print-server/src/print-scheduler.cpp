@@ -21,8 +21,9 @@
  *     2. one device scan (getPrinterList); check every queue against it
  *        (unplugged, paused/stopped, or rejecting queues are skipped)
  *     3. distribute(copies) among *online* queues only, least-loaded first
- *     4. submitPrintJob() per online queue with copies; if a submission
- *        fails, roll its copies into the next online queue (wrapping once).
+ *     4. submit 1-copy jobs per copy assigned to each online queue; if a
+ *        submission fails, roll remaining copies into the next online queue
+ *        (wrapping once).
  */
 
 PrintScheduler::Backend PrintScheduler::defaultBackend() {
@@ -173,22 +174,24 @@ PrintScheduler::ScheduleResult PrintScheduler::schedule(
     }
 
     PrinterDriver& printer = printers_[online[k]];
-    int job_id = backend_.submitJob(printer, image_path, job_name, share);
+    for (int c = 0; c < share; ++c) {
+      int job_id = backend_.submitJob(printer, image_path, job_name, 1);
 
-    if (job_id < 0) {
-      logger::error("Failed to submit " + std::to_string(share) +
-                    " copy/copies to " + printer.queueName() + ": " +
-                    backend_.lastError());
-      failed[k] = true;  // don't try this queue again this round
-      carry     = share;
-      continue;
+      if (job_id < 0) {
+        const int remaining = share - c;
+        logger::error("Failed to submit 1 copy to " + printer.queueName() +
+                      " (" + std::to_string(remaining) +
+                      " remaining): " + backend_.lastError());
+        failed[k] = true;  // don't try this queue again this round
+        carry     = remaining;
+        break;
+      }
+
+      logger::info("Submitted job " + std::to_string(job_id) + " (" + job_name +
+                   ") to " + printer.queueName() + " for 1 copy");
+      result.assignments.push_back({printer.queueNumber(), 1, job_id});
+      result.submitted_copies += 1;
     }
-
-    logger::info("Submitted job " + std::to_string(job_id) + " (" + job_name +
-                 ") to " + printer.queueName() + " for " +
-                 std::to_string(share) + " copy/copies");
-    result.assignments.push_back({printer.queueNumber(), share, job_id});
-    result.submitted_copies += share;
   }
 
   result.unplaced_copies = carry;

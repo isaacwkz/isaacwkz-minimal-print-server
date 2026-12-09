@@ -91,6 +91,22 @@ struct FakePrinterBackend {
   }
 };
 
+std::map<int, int> copiesPerQueue(const PrintScheduler::ScheduleResult& res) {
+  std::map<int, int> totals;
+  for (const auto& a : res.assignments) {
+    CHECK(a.copies == 1);
+    totals[a.queue_number] += a.copies;
+  }
+  return totals;
+}
+
+bool allSubmittedSingleCopy(const FakePrinterBackend& fake) {
+  for (const auto& job : fake.submitted) {
+    if (job.copies != 1) return false;
+  }
+  return true;
+}
+
 }  // namespace
 
 TEST_CASE("Queue discovery filters non-standard names and sorts numerically",
@@ -213,11 +229,12 @@ TEST_CASE("Unavailable queues are skipped and remaining queues share the load",
   REQUIRE(res.ok());
   CHECK(res.submitted_copies == 5);
   CHECK(res.unplaced_copies == 0);
-  REQUIRE(res.assignments.size() == 2);
-  CHECK(res.assignments[0].queue_number == 1);
-  CHECK(res.assignments[0].copies == 3);
-  CHECK(res.assignments[1].queue_number == 7);
-  CHECK(res.assignments[1].copies == 2);
+  REQUIRE(res.assignments.size() == 5);
+  CHECK(allSubmittedSingleCopy(fake));
+  auto counts = copiesPerQueue(res);
+  CHECK(counts.size() == 2);
+  CHECK(counts[1] == 3);
+  CHECK(counts[7] == 2);
 }
 
 TEST_CASE("All queues offline returns No printers online",
@@ -248,10 +265,12 @@ TEST_CASE("Load balancing distributes copies by pending copy count",
     auto           res = scheduler.schedule("/tmp/img.png", 7);
 
     REQUIRE(res.ok());
-    REQUIRE(res.assignments.size() == 3);
-    CHECK(res.assignments[0].copies == 3);
-    CHECK(res.assignments[1].copies == 2);
-    CHECK(res.assignments[2].copies == 2);
+    REQUIRE(res.assignments.size() == 7);
+    CHECK(allSubmittedSingleCopy(fake));
+    auto counts = copiesPerQueue(res);
+    CHECK(counts[1] == 3);
+    CHECK(counts[2] == 2);
+    CHECK(counts[3] == 2);
   }
 
   SECTION("busier queue is skipped until lighter queue catches up") {
@@ -263,17 +282,20 @@ TEST_CASE("Load balancing distributes copies by pending copy count",
 
     auto res1 = scheduler.schedule("/tmp/a.png", 4);
     REQUIRE(res1.ok());
-    REQUIRE(res1.assignments.size() == 1);
-    CHECK(res1.assignments[0].queue_number == 2);
-    CHECK(res1.assignments[0].copies == 4);
+    REQUIRE(res1.assignments.size() == 4);
+    CHECK(allSubmittedSingleCopy(fake));
+    auto counts1 = copiesPerQueue(res1);
+    CHECK(counts1.size() == 1);
+    CHECK(counts1[2] == 4);
 
     auto res2 = scheduler.schedule("/tmp/b.png", 7);
     REQUIRE(res2.ok());
-    REQUIRE(res2.assignments.size() == 2);
-    CHECK(res2.assignments[0].queue_number == 1);
-    CHECK(res2.assignments[0].copies == 1);
-    CHECK(res2.assignments[1].queue_number == 2);
-    CHECK(res2.assignments[1].copies == 6);
+    REQUIRE(res2.assignments.size() == 7);
+    CHECK(allSubmittedSingleCopy(fake));
+    auto counts2 = copiesPerQueue(res2);
+    CHECK(counts2.size() == 2);
+    CHECK(counts2[1] == 1);
+    CHECK(counts2[2] == 6);
   }
 
   SECTION("pending copy query error (-1) falls back cleanly to zero load") {
@@ -285,9 +307,11 @@ TEST_CASE("Load balancing distributes copies by pending copy count",
     auto           res = scheduler.schedule("/tmp/img.png", 2);
 
     REQUIRE(res.ok());
-    REQUIRE(res.assignments.size() == 1);
-    CHECK(res.assignments[0].queue_number == 1);
-    CHECK(res.assignments[0].copies == 2);
+    REQUIRE(res.assignments.size() == 2);
+    CHECK(allSubmittedSingleCopy(fake));
+    auto counts = copiesPerQueue(res);
+    CHECK(counts.size() == 1);
+    CHECK(counts[1] == 2);
   }
 }
 
@@ -305,11 +329,33 @@ TEST_CASE("Submission failures roll over to remaining online queues",
     REQUIRE(res.ok());
     CHECK(res.submitted_copies == 6);
     CHECK(res.unplaced_copies == 0);
-    REQUIRE(res.assignments.size() == 2);
-    CHECK(res.assignments[0].queue_number == 1);
-    CHECK(res.assignments[0].copies == 2);
-    CHECK(res.assignments[1].queue_number == 3);
-    CHECK(res.assignments[1].copies == 4);
+    REQUIRE(res.assignments.size() == 6);
+    CHECK(allSubmittedSingleCopy(fake));
+    auto counts = copiesPerQueue(res);
+    CHECK(counts.size() == 2);
+    CHECK(counts[1] == 2);
+    CHECK(counts[3] == 4);
+  }
+
+  SECTION("mid-share failure rolls remaining copies forward") {
+    FakePrinterBackend fake;
+    QueueBehavior      q1;
+    q1.fail_on_call = 2;  // 1st copy succeeds, 2nd fails -> 2 remaining to Q2
+    fake.addQueue(1, q1);
+    fake.addQueue(2, {PrinterDriver::Status::Online, 0, false});
+
+    PrintScheduler scheduler(fake.makeBackend());
+    auto           res = scheduler.schedule("/tmp/img.png", 6);
+
+    REQUIRE(res.ok());
+    CHECK(res.submitted_copies == 6);
+    CHECK(res.unplaced_copies == 0);
+    REQUIRE(res.assignments.size() == 6);
+    CHECK(allSubmittedSingleCopy(fake));
+    auto counts = copiesPerQueue(res);
+    CHECK(counts.size() == 2);
+    CHECK(counts[1] == 1);
+    CHECK(counts[2] == 5);
   }
 
   SECTION("tail-queue failure wraps around to first online queue") {
@@ -323,11 +369,11 @@ TEST_CASE("Submission failures roll over to remaining online queues",
     REQUIRE(res.ok());
     CHECK(res.submitted_copies == 4);
     CHECK(res.unplaced_copies == 0);
-    REQUIRE(res.assignments.size() == 2);
-    CHECK(res.assignments[0].queue_number == 1);
-    CHECK(res.assignments[0].copies == 2);
-    CHECK(res.assignments[1].queue_number == 1);
-    CHECK(res.assignments[1].copies == 2);
+    REQUIRE(res.assignments.size() == 4);
+    CHECK(allSubmittedSingleCopy(fake));
+    auto counts = copiesPerQueue(res);
+    CHECK(counts.size() == 1);
+    CHECK(counts[1] == 4);
   }
 
   SECTION("all online queues rejecting fails cleanly") {
@@ -347,10 +393,10 @@ TEST_CASE("Submission failures roll over to remaining online queues",
 
   SECTION("partial failure reports both submitted and unplaced copies") {
     FakePrinterBackend fake;
-    // Queue 1 succeeds on first pass, fails on wrap-around; Queue 2 always
-    // fails.
+    // Queue 1 succeeds on first pass (2 copies), fails on wrap-around; Queue 2
+    // always fails.
     QueueBehavior q1;
-    q1.fail_on_call = 2;
+    q1.fail_on_call = 3;
     fake.addQueue(1, q1);
     fake.addQueue(2, {PrinterDriver::Status::Online, 0, true});
 
@@ -362,9 +408,11 @@ TEST_CASE("Submission failures roll over to remaining online queues",
     CHECK(res.submitted_copies == 2);
     CHECK(res.unplaced_copies == 2);
     CHECK(res.error == "Partial failure: some copies could not be scheduled");
-    REQUIRE(res.assignments.size() == 1);
-    CHECK(res.assignments[0].queue_number == 1);
-    CHECK(res.assignments[0].copies == 2);
+    REQUIRE(res.assignments.size() == 2);
+    CHECK(allSubmittedSingleCopy(fake));
+    auto counts = copiesPerQueue(res);
+    CHECK(counts.size() == 1);
+    CHECK(counts[1] == 2);
   }
 }
 

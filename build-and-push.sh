@@ -50,6 +50,21 @@ if ssh "${host}" '! mountpoint -q /mnt/sdcard'; then
   ssh "${host}" 'sudo systemctl start mount-sdcard.service'
 fi
 
+echo "Deploying printer-auto-enable script to ${host}..."
+scp utils/printer-auto-enable.sh "${host}:~/bin/printer-auto-enable.sh"
+ssh "${host}" 'chmod +x ~/bin/printer-auto-enable.sh'
+
+# Ensure printer-auto-enable service and timer exist, stay up-to-date, and poll every 20s.
+sync_service printer-auto-enable.service
+sync_service printer-auto-enable.timer
+ssh "${host}" 'sudo systemctl enable --now printer-auto-enable.timer && sudo systemctl restart printer-auto-enable.timer'
+
+if ! ssh "${host}" 'sudo systemctl is-active --quiet printer-auto-enable.timer'; then
+  echo "printer-auto-enable.timer failed to start:" >&2
+  ssh "${host}" 'sudo systemctl status --no-pager -n 15 printer-auto-enable.timer' >&2 || true
+  exit 1
+fi
+
 # Deploy print-server and print-cli-client, managing print-server.service.
 if ssh "${host}" 'test -f /etc/systemd/system/print-server.service'; then
   echo "Stopping existing print-server.service on ${host}..."
@@ -81,4 +96,4 @@ if ! ssh "${host}" 'sudo systemctl is-active --quiet print-server.service'; then
   exit 1
 fi
 
-echo "Deployment complete; print-server.service is active on ${host}."
+echo "Deployment complete; print-server.service and printer-auto-enable.timer are active on ${host}."

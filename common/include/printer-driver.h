@@ -79,6 +79,10 @@ class PrinterDriver {
 
   // ---- Instance: operations on this queue ----
 
+  // Resumes this queue if paused/stopped and ensures it is accepting jobs
+  // (equivalent to `cupsenable` + `cupsaccept`). Returns false on failure.
+  bool enableQueue();
+
   // Submits an image file to this queue.
   // Returns the job id (> 0) on success, -1 on failure.
   int submitPrintJob(const std::string& image_path, const std::string& job_name,

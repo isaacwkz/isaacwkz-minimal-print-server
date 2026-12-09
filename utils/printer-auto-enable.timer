@@ -1,0 +1,11 @@
+[Unit]
+Description=Poll every 20s to re-enable disabled CUPS printers
+
+[Timer]
+OnActiveSec=20s
+OnUnitInactiveSec=20s
+AccuracySec=1s
+Unit=printer-auto-enable.service
+
+[Install]
+WantedBy=timers.target

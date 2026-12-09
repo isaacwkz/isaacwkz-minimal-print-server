@@ -220,6 +220,8 @@ bool PrinterDriver::addPrinterToCups(int                queue_number,
   ippAddBoolean(request, IPP_TAG_PRINTER, "printer-is-accepting-jobs", 1);
   ippAddInteger(request, IPP_TAG_PRINTER, IPP_TAG_ENUM, "printer-state",
                 IPP_PRINTER_IDLE);
+  ippAddString(request, IPP_TAG_PRINTER, IPP_TAG_NAME, "printer-error-policy",
+               nullptr, "retry-current-job");
 
   // Administrative requests must be sent to the "/admin/" resource path
   ipp_t* response = cupsDoRequest(conn.http, request, "/admin/");
@@ -262,6 +264,40 @@ bool PrinterDriver::removePrinterFromCups(const std::string& queue_name) {
   }
 
   ippDelete(response);
+  clearLastError();
+  return true;
+}
+
+bool PrinterDriver::enableQueue() {
+  ScopedLock     lock;
+  CupsConnection conn;
+  if (conn.http == nullptr) {
+    setLastError(
+        "Failed to connect to CUPS server (timeout or daemon unavailable)");
+    return false;
+  }
+
+  std::string printer_uri = "ipp://localhost/printers/" + queue_name_;
+
+  auto send_admin_op = [&](ipp_op_t op) {
+    ipp_t* request = ippNewRequest(op);
+    ippAddString(request, IPP_TAG_OPERATION, IPP_TAG_URI, "printer-uri",
+                 nullptr, printer_uri.c_str());
+    ipp_t* response = cupsDoRequest(conn.http, request, "/admin/");
+    if (response == nullptr || ippGetStatusCode(response) > IPP_OK_CONFLICT) {
+      setLastErrorFromCups();
+      ippDelete(response);
+      return false;
+    }
+    ippDelete(response);
+    return true;
+  };
+
+  if (!send_admin_op(IPP_OP_RESUME_PRINTER) ||
+      !send_admin_op(CUPS_ACCEPT_JOBS)) {
+    return false;
+  }
+
   clearLastError();
   return true;
 }
