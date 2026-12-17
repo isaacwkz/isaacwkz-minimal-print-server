@@ -13,6 +13,7 @@ constexpr std::string_view dev_file_storage_path  = "/mnt/sdcard/dev-tmp";
 constexpr std::string_view prod_file_storage_path = "/mnt/sdcard/print-store";
 constexpr std::string_view form_image_field       = "file";
 constexpr std::string_view form_copies_field      = "copies";
+constexpr std::string_view form_name_field        = "name";
 
 /* Image constants */
 constexpr int              expected_image_width   = 1200;

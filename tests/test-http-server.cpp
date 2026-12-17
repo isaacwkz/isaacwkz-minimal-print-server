@@ -562,3 +562,40 @@ TEST_CASE("POST /print returns 503 with recovery metadata on schedule failure",
     CHECK(std::filesystem::exists(body["image_path"].get<std::string>()));
   }
 }
+
+TEST_CASE("POST /print saves optional name field in print_job JSON",
+          "[HttpServer][schedule]") {
+  TempDir dir;
+
+  RunningServer srv(dir.pathString(), [](const std::string&, int copies) {
+    PrintScheduler::ScheduleResult sched;
+    sched.requested_copies = copies;
+    sched.submitted_copies = copies;
+    sched.assignments      = {{1, 1, 101}, {2, 1, 102}};
+    return sched;
+  });
+  auto          cli = srv.makeClient();
+
+  httplib::UploadFormDataItems items = {
+      {form_image_field.data(),
+       makePngBytes(expected_image_width, expected_image_height), "photo.png",
+       "image/png"},
+      {form_copies_field.data(), "2", "", ""},
+      {form_name_field.data(), "Alice & Bob", "", ""},
+  };
+
+  auto res = cli.Post(print_endpoint.data(), items);
+  REQUIRE(res);
+  CHECK(res->status == 200);
+
+  auto body = parseJsonResponse(*res);
+  CHECK(body["status"] == "ok");
+
+  std::filesystem::path saved_image(body["image_path"].get<std::string>());
+  std::filesystem::path config_path =
+      saved_image.parent_path() / std::string(print_config_filename);
+  REQUIRE(std::filesystem::exists(config_path));
+  auto job_json = nlohmann::json::parse(readFileBytes(config_path));
+  CHECK(job_json["copies"] == 2);
+  CHECK(job_json["name"] == "Alice & Bob");
+}

@@ -36,7 +36,8 @@ class HttpServer {
   void registerRoutes();
   bool saveUploadedFile(const std::string& print_id,
                         const std::string& image_data, int copies,
-                        std::string& out_image_path) const;
+                        const std::string& name,
+                        std::string&       out_image_path) const;
   void handleStatusRequest(const httplib::Request& req,
                            httplib::Response&      res) const;
   void handlePrintRequest(const httplib::Request& req,
