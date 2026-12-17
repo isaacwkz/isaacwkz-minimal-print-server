@@ -111,7 +111,8 @@ HttpServer::~HttpServer() = default;
 
 bool HttpServer::saveUploadedFile(const std::string& print_id,
                                   const std::string& image_data, int copies,
-                                  std::string& out_image_path) const {
+                                  const std::string& name,
+                                  std::string&       out_image_path) const {
   std::string     base_path = file_path_ + "/" + print_id;
   std::string     save_path;
   std::error_code ec;
@@ -155,7 +156,7 @@ bool HttpServer::saveUploadedFile(const std::string& print_id,
   }
   nlohmann::json print_job = {
       {"copies", copies},
-      {"name", ""},
+      {"name", name},
   };
   out_print_job_file << print_job.dump(2) << "\n";
   if (!out_print_job_file.good()) {
@@ -226,8 +227,14 @@ void HttpServer::handlePrintRequest(const httplib::Request& req,
     return;
   }
 
+  std::string name;
+  if (req.form.has_field(form_name_field.data())) {
+    name = req.form.get_field(form_name_field.data());
+  }
+
   std::string saved_image_path;
-  if (!saveUploadedFile(makePrintId(), file.content, copies, saved_image_path)) {
+  if (!saveUploadedFile(makePrintId(), file.content, copies, name,
+                        saved_image_path)) {
     res.status = 500;
     res.set_content(makeErrorJson("Failed to save print job"),
                     "application/json");
@@ -237,6 +244,7 @@ void HttpServer::handlePrintRequest(const httplib::Request& req,
   logger::info("Received print request: file=" + file.filename +
                ", size=" + std::to_string(file_size) +
                " bytes, copies=" + std::to_string(copies) +
+               (name.empty() ? "" : ", name=" + name) +
                ", saved_path=" + saved_image_path);
 
   PrintScheduler::ScheduleResult sched;
